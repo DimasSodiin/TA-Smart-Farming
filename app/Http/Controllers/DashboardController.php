@@ -6,13 +6,16 @@ use Illuminate\Http\Request;
 use App\Models\SensorData;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
-use Carbon\Carbon; // Wajib ditambahkan
+use Carbon\Carbon;
 
 class DashboardController extends Controller
 {
-    // Helper untuk memformat data grafik agar DRY (Don't Repeat Yourself)
+    private function checkOfflineStatus($latest)
+    {
+        if (!$latest || !isset($latest->created_at)) return true;
+        return Carbon::parse($latest->created_at)->diffInSeconds(now()) > 60;
+    }
+
     private function formatChartData($chartData)
     {
         return [
@@ -22,65 +25,41 @@ class DashboardController extends Controller
         ];
     }
 
-    // ==========================================
-    // 1. HALAMAN UTAMA DASHBOARD
-    // ==========================================
     public function index()
     {
-        $latest = SensorData::latest()->first();
+        $latest = SensorData::latest()->first() ?? (object) [
+            'temperature' => 0, 'humidity' => 0, 'soil_moisture' => 0, 
+            'soil_ph' => 0, 'light_intensity' => 0, 'created_at' => now()
+        ];
         
-        // Logika Status Offline (60 detik)
-        $isOffline = true;
-        if ($latest) {
-            $isOffline = Carbon::parse($latest->created_at)->diffInSeconds(now()) > 60;
-        } else {
-            // Dummy data agar Blade tidak error saat database benar-benar kosong
-            $latest = (object) [
-                'temperature' => 0, 'humidity' => 0, 'soil_moisture' => 0, 
-                'soil_ph' => 0, 'light_intensity' => 0, 'created_at' => now()
-            ];
-        }
-
+        $isOffline = $this->checkOfflineStatus($latest);
         $chartRaw = SensorData::latest()->take(15)->get()->reverse();
         $chart = $this->formatChartData($chartRaw);
 
         return view('dashboard', [
             'latest' => $latest,
+            'isOffline' => $isOffline,
             'temperatures' => $chart['temperatures'],
             'humidities' => $chart['humidities'],
             'times' => $chart['times'],
-            'isOffline' => $isOffline
         ]);
     }
 
-    // ==========================================
-    // 2. ENDPOINT AJAX UNTUK REAL-TIME GRAFIK
-    // ==========================================
     public function data()
     {
         $latest = SensorData::latest()->first();
-        
-        $isOffline = true;
-        if ($latest) {
-            $isOffline = Carbon::parse($latest->created_at)->diffInSeconds(now()) > 60;
-        }
-
         $chartRaw = SensorData::latest()->take(15)->get()->reverse();
-        $chart = $this->formatChartData($chartRaw);
 
         return response()->json([
             'latest' => $latest ?? [
                 'temperature' => 0, 'humidity' => 0, 'soil_moisture' => 0, 
                 'soil_ph' => 0, 'light_intensity' => 0
             ],
-            'is_offline' => $isOffline,
-            'chart' => $chart
+            'is_offline' => $this->checkOfflineStatus($latest),
+            'chart' => $this->formatChartData($chartRaw)
         ]);
     }
 
-    // ==========================================
-    // 3. HALAMAN AI SMART ANALYSIS (GEMINI)
-    // ==========================================
     public function analytic(Request $request)
     {
         $latest = SensorData::latest()->first();
@@ -88,68 +67,76 @@ class DashboardController extends Controller
 
         if ($latest) {
             $apiKey = env('GEMINI_API_KEY');
-            
-            if (!empty($apiKey)) {
-                if ($request->has('refresh')) {
-                    Cache::forget('gemini_smart_analysis');
-                }
+            $baseUrl = env('GEMINI_PROXY_URL', 'https://generativelanguage.googleapis.com');
+            $cacheKey = 'gemini_smart_analysis_final';
 
-                $analysis = Cache::remember('gemini_smart_analysis', now()->addMinutes(15), function () use ($latest, $apiKey) {
-                    $prompt = "Kamu adalah ahli pertanian cerdas. Analisis data lahan ini: Suhu {$latest->temperature}°C, Kelembaban Udara {$latest->humidity}%, Kelembaban Tanah {$latest->soil_moisture}%, pH Tanah {$latest->soil_ph}, Intensitas Cahaya {$latest->light_intensity} Lux. 
-                    Buatlah analisis singkat dalam format JSON persis seperti ini tanpa ada tambahan teks atau backtick markdown:
-                    {
-                        \"status\": \"OPTIMAL / WARNING / CRITICAL\",
-                        \"warna_status\": \"primary / yellow / red\",
-                        \"ringkasan\": \"Ringkasan kondisi.\",
-                        \"kelembaban_tanah_teks\": \"Analisis tanah.\",
-                        \"ph_tanah_teks\": \"Analisis pH.\",
-                        \"suhu_udara_teks\": \"Analisis suhu.\",
-                        \"cahaya_teks\": \"Analisis cahaya.\",
-                        \"rekomendasi_1_judul\": \"Aksi 1\",
-                        \"rekomendasi_1_teks\": \"Penjelasan 1\",
-                        \"rekomendasi_2_judul\": \"Aksi 2\",
-                        \"rekomendasi_2_teks\": \"Penjelasan 2\"
-                    }";
-
-                    try {
-                        // Menggunakan model flash terbaru
-                        $response = Http::withoutVerifying()->post("https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key={$apiKey}", [
-                            'contents' => [['parts' => [['text' => $prompt]]]]
-                        ]);
-
-                        if ($response->successful()) {
-                            $rawText = $response->json('candidates.0.content.parts.0.text');
-                            $cleanJson = str_replace(['```json', '```'], '', $rawText); 
-                            return json_decode(trim($cleanJson), true);
-                        }
-                    } catch (\Exception $e) {
-                        return null;
-                    }
-                    return null;
-                });
+            if ($request->has('refresh')) {
+                Cache::forget($cacheKey);
             }
+
+            $analysis = Cache::remember($cacheKey, now()->addMinutes(30), function () use ($latest, $apiKey, $baseUrl) {
+                if (empty($apiKey)) return ['error' => 'API Key belum diatur.'];
+
+                // Gunakan v1beta untuk Gemini 2.5 Flash
+                $url = "{$baseUrl}/v1beta/models/gemini-1.5-flash:generateContent?key={$apiKey}";
+
+                $prompt = "Analisis data sensor pertanian cabai rawit: Suhu {$latest->temperature}°C, Kelembaban Udara {$latest->humidity}%, Kelembaban Tanah {$latest->soil_moisture}%, pH Tanah {$latest->soil_ph}, Cahaya {$latest->light_intensity} Lux.";
+
+                try {
+                    $response = Http::withoutVerifying()->post($url, [
+                        'contents' => [
+                            ['parts' => [['text' => $prompt]]]
+                        ],
+                        'generationConfig' => [
+                            'response_mime_type' => 'application/json',
+                            'response_schema' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'status' => ['type' => 'string'],
+                                    'warna_status' => ['type' => 'string'],
+                                    'ringkasan' => ['type' => 'string'],
+                                    'kelembaban_tanah_teks' => ['type' => 'string'],
+                                    'ph_tanah_teks' => ['type' => 'string'],
+                                    'suhu_udara_teks' => ['type' => 'string'],
+                                    'cahaya_teks' => ['type' => 'string'],
+                                    'rekomendasi_1_judul' => ['type' => 'string'],
+                                    'rekomendasi_1_teks' => ['type' => 'string'],
+                                    'rekomendasi_2_judul' => ['type' => 'string'],
+                                    'rekomendasi_2_teks' => ['type' => 'string'],
+                                ]
+                            ]
+                        ]
+                    ]);
+
+                    if ($response->successful()) {
+                        $rawText = $response->json('candidates.0.content.parts.0.text');
+                        return json_decode($rawText, true);
+                    }
+
+                    return ['error' => 'Gagal memuat analisis.'];
+                } catch (\Exception $e) {
+                    return ['error' => $e->getMessage()];
+                }
+            });
         }
 
         return view('analytic', compact('analysis', 'latest'));
     }
 
-    // ==========================================
-    // 4. HALAMAN LOGS SENSOR (HISTORY)
-    // ==========================================
     public function logs(Request $request)
     {
         $query = SensorData::query();
 
-        // Pencarian
         if ($request->filled('search')) {
             $s = $request->search;
-            $query->where('temperature', 'like', "%$s%")
+            $query->where(function($q) use ($s) {
+                $q->where('temperature', 'like', "%$s%")
                   ->orWhere('humidity', 'like', "%$s%")
                   ->orWhere('soil_moisture', 'like', "%$s%")
                   ->orWhere('soil_ph', 'like', "%$s%");
+            });
         }
 
-        // Filter Waktu
         if ($request->filled('filter')) {
             match($request->filter) {
                 'today' => $query->whereDate('created_at', today()),
@@ -160,20 +147,14 @@ class DashboardController extends Controller
             };
         }
 
-        $logs = $query->orderBy($request->input('sort_by', 'created_at'), $request->input('sort_direction', 'desc'))
-                      ->paginate(10)
-                      ->withQueryString();
-
+        $logs = $query->orderBy('created_at', 'desc')->paginate(15)->withQueryString();
         return view('logs', compact('logs'));
     }
 
-    // ==========================================
-    // 5. FITUR EXPORT DATA KE CSV
-    // ==========================================
-    public function export(Request $request)
+    public function export()
     {
         $logs = SensorData::orderBy('created_at', 'desc')->get();
-        $filename = "FieldMonitor_Logs_" . now()->format('Ymd_His') . ".csv";
+        $filename = "Monitoring_Lahan_" . now()->format('Ymd_His') . ".csv";
 
         $callback = function() use($logs) {
             $file = fopen('php://output', 'w');
